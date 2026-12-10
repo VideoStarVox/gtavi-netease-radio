@@ -1,0 +1,26 @@
+# Build outputs & release archives
+dist/
+build/
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.ilk
+*.asi
+*.exe
+*.dll
+*.zip
+
+# Runtime user data (NEVER commit cookies, configs, logs, or audio/image cache)
+cookie.txt
+config.ini
+cache/
+*.log
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+*.user
