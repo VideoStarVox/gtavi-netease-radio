@@ -1,11 +1,18 @@
 #pragma once
 
 #include "radio_engine.h"
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace radio {
+
+namespace detail {
+using FetchSongs = std::function<bool(const std::string& ids, std::string& response)>;
+bool parsePlaylist(const std::string& body, const FetchSongs& fetchSongs,
+                   std::string& name, std::vector<Track>& tracks, std::string& err);
+}  // namespace detail
 
 class NetEaseApi {
 public:
