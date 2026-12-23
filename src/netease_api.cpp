@@ -118,20 +118,29 @@ std::string joinArtists(const json& arr) {
     return out;
 }
 
+std::string textField(const json& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string{};
+}
+
+int64_t trackId(const json& entry) {
+    const auto id = entry.find("id");
+    return id != entry.end() && id->is_number_integer() ? id->get<int64_t>() : 0;
+}
+
 Track parseTrackObject(const json& s) {
     Track t;
-    if (!s.is_object()) return t;
-    t.id = s.value("id", static_cast<int64_t>(0));
-    t.title = s.value("name", std::string());
+    t.id = trackId(s);
+    if (t.id <= 0) return t;
+    t.title = textField(s, "name");
     if (s.contains("ar") && s["ar"].is_array()) t.artist = joinArtists(s["ar"]);
     else if (s.contains("artists") && s["artists"].is_array()) t.artist = joinArtists(s["artists"]);
 
-    if (s.contains("al") && s["al"].is_object()) {
-        t.album = s["al"].value("name", std::string());
-        t.coverUrl = s["al"].value("picUrl", std::string());
-    } else if (s.contains("album") && s["album"].is_object()) {
-        t.album = s["album"].value("name", std::string());
-        t.coverUrl = s["album"].value("picUrl", std::string());
+    auto album = s.find("al");
+    if (album == s.end() || !album->is_object()) album = s.find("album");
+    if (album != s.end() && album->is_object()) {
+        t.album = textField(*album, "name");
+        t.coverUrl = textField(*album, "picUrl");
     }
     if (t.coverUrl.rfind("http://", 0) == 0) t.coverUrl = "https://" + t.coverUrl.substr(7);
 
@@ -364,63 +373,108 @@ std::vector<Playlist> NetEaseApi::getUserPlaylists(int64_t uid) {
 
 bool NetEaseApi::getPlaylistTracks(const std::string& playlistId, std::string& outName, std::vector<Track>& outTracks, std::string& outErr) {
     outTracks.clear();
+    outErr.clear();
+    outName.clear();
     std::string body;
     if (!postForm(L"/api/v6/playlist/detail", "id=" + urlEncode(playlistId) + "&n=200&s=0", body, nullptr, &outErr)) return false;
-    try {
-        auto j = json::parse(body);
-        if (j.value("code", 0) != 200 || !j.contains("playlist") || !j["playlist"].is_object()) {
-            outErr = "加载歌单失败 (code=" + std::to_string(j.value("code", 0)) + ")";
-            return false;
-        }
-        const auto& pl = j["playlist"];
-        outName = pl.value("name", std::string("歌单"));
+    return detail::parsePlaylist(body, [this](const std::string& ids, std::string& response) {
+        return postForm(L"/api/v3/song/detail", "c=" + urlEncode(ids), response);
+    }, outName, outTracks, outErr);
+}
 
-        std::vector<int64_t> allIds;
-        if (pl.contains("trackIds") && pl["trackIds"].is_array()) {
-            for (const auto& ti : pl["trackIds"]) {
-                int64_t tid = ti.value("id", static_cast<int64_t>(0));
-                if (tid > 0) allIds.push_back(tid);
-                if (allIds.size() >= 200) break;
-            }
-        }
-        if (pl.contains("tracks") && pl["tracks"].is_array()) {
-            for (const auto& s : pl["tracks"]) {
-                Track t = parseTrackObject(s);
-                if (t.id > 0) outTracks.push_back(std::move(t));
-            }
-        }
-
-        // If playlist/detail only returned a subset of tracks (common when logged out or large playlists), fetch remaining via song/detail
-        if (allIds.size() > outTracks.size()) {
-            std::vector<Track> full;
-            full.reserve(allIds.size());
-            constexpr size_t kBatch = 80;
-            for (size_t off = 0; off < allIds.size(); off += kBatch) {
-                std::string cArr = "[";
-                size_t end = std::min(allIds.size(), off + kBatch);
-                for (size_t i = off; i < end; ++i) {
-                    if (i > off) cArr += ",";
-                    cArr += "{\"id\":" + std::to_string(allIds[i]) + "}";
-                }
-                cArr += "]";
-                std::string dbody, derr;
-                if (postForm(L"/api/v3/song/detail", "c=" + urlEncode(cArr), dbody, nullptr, &derr)) {
-                    auto dj = json::parse(dbody);
-                    if (dj.contains("songs") && dj["songs"].is_array()) {
-                        for (const auto& s : dj["songs"]) {
-                            Track t = parseTrackObject(s);
-                            if (t.id > 0) full.push_back(std::move(t));
-                        }
-                    }
-                }
-            }
-            if (!full.empty()) outTracks = std::move(full);
-        }
-        return !outTracks.empty();
-    } catch (...) {
-        outErr = "解析歌单数据失败";
+bool detail::parsePlaylist(const std::string& body, const FetchSongs& fetchSongs,
+                           std::string& name, std::vector<Track>& tracks, std::string& err) {
+    err.clear();
+    tracks.clear();
+    const auto root = json::parse(body, nullptr, false);
+    if (root.is_discarded()) {
+        err = "解析歌单响应失败（JSON 格式错误）";
         return false;
     }
+    const auto code = root.find("code");
+    const auto pl = root.find("playlist");
+    if (code == root.end() || !code->is_number_integer()) {
+        err = "解析歌单响应失败（code 缺失或格式错误）";
+        return false;
+    }
+    if (*code != 200 || pl == root.end() || !pl->is_object()) {
+        err = "加载歌单失败 (code=" + code->dump() + ")";
+        return false;
+    }
+    name = textField(*pl, "name");
+    if (name.empty()) name = "歌单";
+
+    std::vector<int64_t> order;
+    auto ids = pl->find("trackIds");
+    if (ids != pl->end() && ids->is_array()) {
+        for (const auto& entry : *ids) {
+            const auto id = trackId(entry);
+            if (id > 0) order.push_back(id);
+            if (order.size() == 200) break;
+        }
+    }
+
+    // Only trackIds defines the requested order. With no index, keep the original list verbatim.
+    std::map<int64_t, Track> byId;
+    auto embedded = pl->find("tracks");
+    if (embedded != pl->end() && embedded->is_array()) {
+        for (const auto& song : *embedded) {
+            Track t = parseTrackObject(song);
+            if (t.id <= 0) continue;
+            if (order.empty()) tracks.push_back(std::move(t));
+            else byId.emplace(t.id, std::move(t));
+        }
+    }
+    if (order.empty()) {
+        if (tracks.empty()) err = "歌单为空或没有有效曲目 ID";
+        return !tracks.empty();
+    }
+
+    std::vector<int64_t> missing;
+    for (auto id : order) {
+        if (!byId.count(id)) {
+            missing.push_back(id);
+            byId.emplace(id, Track{});  // Fetch repeated IDs once, replay each occurrence below.
+        }
+    }
+    constexpr size_t kBatch = 80;
+    std::string failure;
+    for (size_t start = 0; start < missing.size(); start += kBatch) {
+        auto batch = json::array();
+        for (size_t i = start; i < std::min(start + kBatch, missing.size()); ++i) {
+            batch.push_back({{"id", missing[i]}});
+        }
+        std::string response;
+        if (!fetchSongs(batch.dump(), response)) {
+            failure = "曲目详情请求失败";
+            continue;
+        }
+        const auto data = json::parse(response, nullptr, false);
+        const auto status = data.find("code");
+        if (status != data.end() && *status != 200) {
+            failure = status->is_number_integer() ? "曲目详情 code=" + status->dump() : "曲目详情 code 异常";
+            continue;
+        }
+        auto songs = data.find("songs");
+        if (songs == data.end() || !songs->is_array()) {
+            failure = data.is_discarded() ? "曲目详情 JSON 格式错误" : "曲目详情 songs 异常";
+            continue;
+        }
+        for (const auto& song : *songs) {
+            const auto id = trackId(song);
+            auto slot = byId.find(id);
+            if (slot != byId.end() && !slot->second.id) slot->second = parseTrackObject(song);
+        }
+    }
+    for (auto id : order) {
+        const auto& t = byId.at(id);
+        if (t.id > 0) tracks.push_back(t);
+    }
+    if (tracks.size() < order.size()) {
+        err = "歌单已解析 " + std::to_string(tracks.size()) + "/" + std::to_string(order.size()) + " 首";
+        if (!failure.empty()) err += "：" + failure;
+    }
+    return !tracks.empty();
 }
 
 bool NetEaseApi::getDailyRecommend(std::vector<Track>& outTracks, std::string& outErr) {

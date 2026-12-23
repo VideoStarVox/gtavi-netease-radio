@@ -486,6 +486,9 @@ void RadioEngine::loadPlaylistSync(const std::string& playlistId, bool autoPlay)
     } else {
         ok = st.api.getPlaylistTracks(playlistId, plName, tracks, err);
     }
+    if (ok && !err.empty()) {
+        log("loadPlaylist partial (" + playlistId + "): " + err);
+    }
 
     if (!ok || tracks.empty()) {
         std::lock_guard<std::mutex> lk(st.mu);
